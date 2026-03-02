@@ -1,0 +1,565 @@
+from textblob import TextBlob
+from flask_jwt_extended import create_access_token , jwt_required, get_jwt_identity
+from werkzeug.security import check_password_hash , generate_password_hash
+from flask import Blueprint, request, jsonify
+from datetime import datetime, timedelta, date
+from zoneinfo import ZoneInfo
+from .models import User , Thought
+from . import db
+import os 
+import google.generativeai as genai
+
+
+# ==================== CONSTANTS ====================
+NEPAL_TZ = ZoneInfo("Asia/Kathmandu")  # Nepal timezone
+VALID_CATEGORIES = ['worries', 'fears', 'goals', 'emotion']
+
+
+# ==================== TIMEZONE HELPERS ====================
+def now_nepal():
+    """Get current Nepal time."""
+    return datetime.now(NEPAL_TZ)
+
+def start_of_day_nepal(days_ago=0):
+    """Get start of day in Nepal time, adjusted for days ago, in UTC for DB query."""
+    dt = now_nepal().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_ago)
+    return dt.astimezone(ZoneInfo("UTC"))
+
+def start_of_week_nepal(weeks_ago=0):
+    """Get start of the week in Nepal time, in UTC for DB query."""
+    today = now_nepal()
+    start_week = today - timedelta(days=today.weekday() + weeks_ago * 7)
+    start_week = start_week.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_week.astimezone(ZoneInfo("UTC"))
+
+# ==================== GEMINI AI SETUP ====================
+genai_key = os.getenv("GEMINI_API_KEY")
+genai.configure(api_key=genai_key)
+model = genai.GenerativeModel("models/gemini-2.5-flash")# free tier model
+
+# ==================== STATS & PROMPT HELPERS ====================
+# ---------------------- AI Feedback Helpers ----------------------
+def calculate_stats(contents):
+    """Calculate stats WITHOUT storing actual content - privacy-safe."""
+    total_entries = len(contents)
+    stress_count = 0
+    growth_count = 0
+    category_count = {}
+    emotion_breakdown = {"positive": 0, "negative": 0, "neutral": 0}
+    
+    for c in contents:
+        category_count[c.category] = category_count.get(c.category, 0) + 1
+
+        if c.category in ["worries", "fears"]:
+            stress_count += 1
+        elif c.category == "emotion":
+            if c.emotion_type == "negative":
+                stress_count += 1
+                emotion_breakdown["negative"] += 1
+            elif c.emotion_type == "positive":
+                growth_count += 1
+                emotion_breakdown["positive"] += 1
+            else:
+                emotion_breakdown["neutral"] += 1
+        elif c.category == "goals":
+            growth_count += 1
+
+    stress_percent = round((stress_count / total_entries) * 100, 2) if total_entries else 0
+    growth_percent = round((growth_count / total_entries) * 100, 2) if total_entries else 0
+    dominant_category = max(category_count, key=category_count.get) if category_count else None
+
+    return {
+        "total_entries": total_entries,
+        "stress_count": stress_count,
+        "growth_count": growth_count,
+        "stress_percent": stress_percent,
+        "growth_percent": growth_percent,
+        "category_count": category_count,
+        "emotion_breakdown": emotion_breakdown,
+        "dominant_category": dominant_category
+    }
+     
+def build_daily_prompt_privacy_safe(stats, yesterday_stress_percent):
+    """Builds the Gemini prompt using ONLY aggregated stats - NO user content."""
+    category_summary = ", ".join([f"{k}: {v}" for k, v in stats["category_count"].items()])
+    emotion_summary = (
+        f"Positive: {stats['emotion_breakdown']['positive']}, "
+        f"Negative: {stats['emotion_breakdown']['negative']}, "
+        f"Neutral: {stats['emotion_breakdown']['neutral']}"
+    )
+    trend_direction = "up" if stats["stress_percent"] > yesterday_stress_percent else "down"
+    stress_change = round(abs(stats["stress_percent"] - yesterday_stress_percent), 2)
+
+    return f"""
+You are a compassionate mental wellness coach providing feedback based on a user's daily journal statistics.
+
+IMPORTANT: You do NOT have access to the user's actual thoughts. Only provide feedback based on the numbers below.
+
+Today's Statistics:
+- Total entries logged: {stats['total_entries']}
+- Category breakdown: {category_summary}
+- Stress-related entries: {stats['stress_count']} ({stats['stress_percent']}%)
+- Growth-related entries: {stats['growth_count']} ({stats['growth_percent']}%)
+- Emotion breakdown: {emotion_summary}
+- Most frequent category: {stats['dominant_category']}
+- Stress trend compared to yesterday: {trend_direction} by {stress_change}%
+
+Your response must include exactly:
+1. A warm 2-3 sentence reflection on what these patterns might indicate about their day.
+2. One specific actionable tip based on their dominant category ({stats['dominant_category']}).
+3. A short 1 sentence encouraging closing line.
+
+Rules:
+- DO NOT make up or imagine what the user wrote. Speak only to the patterns.
+- Tone must be warm, human, and supportive. Never clinical or generic.
+- Acknowledge you're responding to patterns, not content (e.g., "Your tracking shows..." not "You wrote about...")
+- Total response must be under 150 words.
+""".strip()
+
+def build_weekly_prompt_privacy_safe(stats, last_week_stress_percent):
+    """Builds the Gemini prompt using ONLY aggregated stats - NO user content."""
+    category_summary = ", ".join([f"{k}: {v}" for k, v in stats["category_count"].items()])
+    emotion_summary = (
+        f"Positive: {stats['emotion_breakdown']['positive']}, "
+        f"Negative: {stats['emotion_breakdown']['negative']}, "
+        f"Neutral: {stats['emotion_breakdown']['neutral']}"
+    )
+    trend_direction = "up" if stats["stress_percent"] > last_week_stress_percent else "down"
+    stress_change = round(abs(stats["stress_percent"] - last_week_stress_percent), 2)
+
+    return f"""
+You are a compassionate mental wellness coach providing feedback based on a user's weekly journal statistics.
+
+IMPORTANT: You do NOT have access to the user's actual thoughts. Only provide feedback based on the numbers below.
+
+This Week's Statistics:
+- Total entries logged: {stats['total_entries']}
+- Category breakdown: {category_summary}
+- Stress-related entries: {stats['stress_count']} ({stats['stress_percent']}%)
+- Growth-related entries: {stats['growth_count']} ({stats['growth_percent']}%)
+- Emotion breakdown: {emotion_summary}
+- Most frequent category: {stats['dominant_category']}
+- Stress trend compared to last week: {trend_direction} by {stress_change}%
+
+Your response must include exactly:
+1. A 3-4 sentence reflection on what these weekly patterns suggest about their mental state.
+2. One key insight about what their dominant category ({stats['dominant_category']}) frequency may indicate.
+3. Two concrete actionable suggestions for the coming week based on these statistics.
+4. A motivational closing line.
+
+Rules:
+- DO NOT make up or imagine what the user wrote. Speak only to the statistical patterns.
+- Tone must be warm, human, and coach-like. Never clinical or generic.
+- Acknowledge you're responding to data patterns (e.g., "The data shows..." not "You mentioned...")
+- Total response must be under 220 words.
+""".strip()
+
+# ==================== INITIALIZE CACHES & BLUEPRINT ====================
+_daily_feedback_cache = {}
+_weekly_feedback_cache = {}
+api = Blueprint('api', __name__)
+
+# ==================== AUTHENTICATION ROUTES ====================
+@api.route('/api/signup', methods=['POST'])
+def api_signup():
+    data = request.get_json()
+    email = data.get('email', '').strip().lower()
+    first_name = data.get('first_name')
+    password1 = data.get('password')
+    password2 = data.get('confirm_password')
+
+    if not email or not first_name or not password1 or not password2:
+        return jsonify({"error": "All fields required"}), 400
+    if password1 != password2:
+        return jsonify({"error": "Passwords do not match"}), 400
+    if User.query.filter_by(email=email).first():
+        return jsonify({"error": "Email already exists"}), 400
+
+    new_user = User(
+        email=email,
+        first_name=first_name,
+        password=generate_password_hash(password1)
+    )
+    db.session.add(new_user)
+    db.session.commit()
+
+    token = create_access_token(identity=str(new_user.id))
+    return jsonify({"message": "User of darpan created", "token": token}), 201
+
+@api.route('/api/login', methods=['POST'])
+def api_login():
+    data = request.get_json()
+
+    if not data:
+        return jsonify({"error": "No JSON data received"}), 400
+
+    email = data.get('email', '').strip().lower()
+    password = data.get('password')
+
+    if not email or not password:
+        return jsonify({"error": "Email and password required"}), 400
+
+    user = User.query.filter_by(email=email).first()
+
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+
+    if not check_password_hash(user.password, password):
+        return jsonify({"error": "Wrong password"}), 401
+
+    token = create_access_token(identity=str(user.id))
+
+
+    return jsonify({
+        "message": "Login is successful",
+        "token": token
+    }), 200
+    
+@api.route('/api/profile', methods=['GET'])
+@jwt_required()
+def api_profile():
+    user_id = int(get_jwt_identity())
+    user = db.session.get(User, user_id)
+
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+
+    return jsonify({
+        "id": user.id,
+        "email": user.email,
+        "first_name": user.first_name
+    }), 200
+    
+# ==================== THOUGHTS CRUD ROUTES ====================
+@api.route('/api/thoughts', methods=['POST'])
+@jwt_required()
+def create_content():
+    data = request.get_json()
+    content_text = data.get('content')
+    category = (data.get('category') or "").lower()
+
+    if not content_text:
+        return jsonify({"error": "content is required"}), 400
+    
+    if len(content_text) > 1000:
+        return jsonify({"error": "content must be under 1000 characters"}), 400
+    
+    if category not in VALID_CATEGORIES:
+        return jsonify({"error": f"Invalid category. Must be one of {VALID_CATEGORIES}"}), 400
+
+    user_id = int(get_jwt_identity())
+    sentiment_score = None
+    emotion_type = None
+    
+    if category == "emotion":
+        blob = TextBlob(content_text)
+        polarity = blob.sentiment.polarity #-1 to +1
+        sentiment_score = polarity
+        
+        if polarity > 0.1:
+            emotion_type = "positive"
+        elif polarity < -0.1:
+            emotion_type = "negative"
+        else:
+            emotion_type = "neutral"
+    
+    new_content = Thought(
+        content = content_text,
+        category = category,
+        user_id = user_id,
+        sentiment_score = sentiment_score,
+        emotion_type = emotion_type
+    )
+    db.session.add(new_content)
+    db.session.commit()
+
+    return jsonify({"message": "Content created", "content_id": new_content.id}), 201
+
+@api.route('/api/thoughts', methods=['GET'])
+@jwt_required()
+def get_content():
+    user_id = int(get_jwt_identity())
+    contents = Thought.query.filter_by(user_id=user_id).all()
+    contents_list = [{"id": c.id, "content": c.content, "category": c.category, "emotion_type": c.emotion_type ,"sentiment_score": c.sentiment_score , "date": c.date.isoformat() if c.date else None} for c in contents]
+    return jsonify({"thoughts": contents_list}), 200
+
+@api.route('/api/thoughts/filter' , methods=['GET'])
+@jwt_required()
+def get_content_by_category():
+    user_id = int(get_jwt_identity())
+    category = request.args.get('category','').lower()
+    if category not in VALID_CATEGORIES:
+        return jsonify({"error": f"Invalid category. Choose one of {VALID_CATEGORIES}"}), 400
+    
+    contents = Thought.query.filter_by(user_id = user_id , category = category).all()
+    return jsonify([{"id": c.id , "content": c.content , "date": c.date.isoformat() if c.date else None} for c in contents]), 200
+
+
+@api.route('/api/thoughts/<int:content_id>', methods=['PUT'])
+@jwt_required()
+def update_content(content_id):
+    data = request.get_json()
+    new_content = data.get('content')
+    new_category = data.get('category', '').lower()
+    if not new_content:
+        return jsonify({"error": " content is required"}), 400
+    if len(new_content) > 1000:
+        return jsonify({"error": "content must be under 1000 characters"}), 400
+    if new_category not in VALID_CATEGORIES:
+        return jsonify({"error": f"Invalid category. Must be one of {VALID_CATEGORIES}"}), 400
+
+    user_id = int(get_jwt_identity())
+    contents = db.session.get(Thought, content_id)
+
+    if not contents or contents.user_id != user_id:
+        return jsonify({"error": "content not found"}), 404
+
+    contents.content = new_content
+    contents.category = new_category
+    
+    if new_category == "emotion":
+        blob = TextBlob(new_content)
+        polarity = blob.sentiment.polarity
+        contents.sentiment_score = polarity
+
+        if polarity > 0.1:
+            contents.emotion_type = "positive"
+        elif polarity < -0.1:
+            contents.emotion_type = "negative"
+        else:
+            contents.emotion_type = "neutral"
+    else:
+        # Clear sentiment fields if category changed away from emotion
+        contents.sentiment_score = None
+        contents.emotion_type = None
+    db.session.commit()
+    return jsonify({"message": "Content updated"}), 200
+
+
+@api.route('/api/thoughts/<int:content_id>', methods=['DELETE'])
+@jwt_required()
+def delete_content(content_id):
+    user_id = int(get_jwt_identity())
+    contents = db.session.get(Thought, content_id)
+
+    if not contents or contents.user_id != user_id:
+        return jsonify({"error": "Content not found"}), 404
+
+    db.session.delete(contents)
+    db.session.commit()
+    return jsonify({"message": "Contents deleted"}), 200
+
+@api.route('/api/thoughts/week', methods=['GET'])
+@jwt_required()
+def get_week_content():
+    user_id = int(get_jwt_identity()) 
+     # Start of this week in UTC (Nepal time aware)
+    week_ago_utc = start_of_week_nepal()     
+    contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= week_ago_utc
+    ).all()
+    return jsonify([{"id": c.id , "content": c.content , "category": c.category , "date":c.date.isoformat() if c.date else None} for c in contents]) , 200
+
+
+# ==================== ANALYTICS ROUTES ====================
+
+@api.route('/api/summary/week', methods=['GET'])
+@jwt_required()
+def get_week_summary():
+    user_id = int(get_jwt_identity())
+    week_ago_utc = start_of_week_nepal()        # start of this week
+    last_week_ago_utc = start_of_week_nepal(1)  # start of last week
+
+    this_week_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= week_ago_utc
+    ).all()
+
+    last_week_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= last_week_ago_utc,
+        Thought.date < week_ago_utc
+    ).all()
+
+    # If no entries this week
+    if not this_week_contents:
+        return jsonify({
+            "total_entries": 0,
+            "distribution": {"stress_percent": 0, "growth_percent": 0},
+            "dominant_category": None,
+            "trend": {"focus": None, "compared_to": "last_week", "percent_change": 0}
+        }), 200
+
+    # Calculate stats using shared helper
+    this_week = calculate_stats(this_week_contents)
+    last_week = calculate_stats(last_week_contents) if last_week_contents else None
+    last_week_stress_percent = last_week["stress_percent"] if last_week else 0
+    last_week_growth_percent = last_week["growth_percent"] if last_week else 0
+
+    # Trend calculation
+    if this_week["stress_percent"] >= this_week["growth_percent"]:
+        focus = "stress"
+        percent_change = round(this_week["stress_percent"] - last_week_stress_percent, 2)
+    else:
+        focus = "growth"
+        percent_change = round(this_week["growth_percent"] - last_week_growth_percent, 2)
+
+    return jsonify({
+        "total_entries": this_week["total_entries"],
+        "distribution": {
+            "stress_percent": this_week["stress_percent"],
+            "growth_percent": this_week["growth_percent"]
+        },
+        "dominant_category": this_week["dominant_category"],
+        "trend": {
+            "focus": focus,
+            "compared_to": "last_week",
+            "percent_change": percent_change
+        }
+    }), 200
+
+# ==================== AI FEEDBACK ROUTES ====================
+@api.route('/api/feedback/daily', methods=['GET'])
+@jwt_required()
+def get_daily_feedback():
+    global _daily_feedback_cache 
+    user_id = int(get_jwt_identity())
+    cache_key = f"{user_id}:{date.today()}"
+
+    # Return cached feedback if already generated today
+    if cache_key in _daily_feedback_cache:
+        return jsonify({"ai_feedback": _daily_feedback_cache[cache_key], "cached": True}), 200
+
+    today_start_utc = start_of_day_nepal()       # start of today in UTC
+    yesterday_start_utc = start_of_day_nepal(1)  # start of yesterday in UTC
+
+    today_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= today_start_utc
+    ).all()
+
+    if not today_contents:
+        return jsonify({"message": "No entries found for today. Start logging your thoughts!"}), 200
+
+    yesterday_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= yesterday_start_utc,
+        Thought.date < today_start_utc
+    ).all()
+
+    # Calculate stats for today and yesterday
+    today_stats = calculate_stats(today_contents)
+    yesterday_stats = calculate_stats(yesterday_contents) if yesterday_contents else None
+    yesterday_stress_percent = yesterday_stats["stress_percent"] if yesterday_stats else 0
+
+    # PRIVACY-SAFE: Use stats-only prompt (no actual thought content)
+    prompt = build_daily_prompt_privacy_safe(today_stats, yesterday_stress_percent)
+
+    try:
+        response = model.generate_content(
+            prompt,
+            generation_config={
+                "max_output_tokens": 600,
+                "temperature": 0.7
+            }
+        )
+        ai_feedback = response.text
+    except Exception as e:
+        return jsonify({"error": f"Gemini API error: {str(e)}"}), 500
+
+    # Store in cache before returning
+    _daily_feedback_cache[cache_key] = ai_feedback
+
+    return jsonify({
+        "period": "daily",
+        "total_entries": today_stats["total_entries"],
+        "stress_percent": today_stats["stress_percent"],
+        "growth_percent": today_stats["growth_percent"],
+        "dominant_category": today_stats["dominant_category"],
+        "category_count": today_stats["category_count"],
+        "emotion_breakdown": today_stats["emotion_breakdown"],
+        "ai_feedback": ai_feedback,
+        "cached": False
+    }), 200
+
+
+@api.route('/api/weekly', methods=['GET'])
+@jwt_required()
+def get_weekly():
+    global _weekly_feedback_cache
+    user_id = int(get_jwt_identity())
+    cache_key = f"{user_id}:{date.today().isocalendar()[1]}"
+
+    # Return cached result if already generated this week
+    if cache_key in _weekly_feedback_cache:
+        return jsonify(_weekly_feedback_cache[cache_key]), 200
+
+    week_ago_utc = start_of_week_nepal()        # start of this week in UTC
+    last_week_ago_utc = start_of_week_nepal(1)  # start of last week in UTC  
+
+    # Single DB query per period
+    this_week_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= week_ago_utc
+    ).all()
+
+    if not this_week_contents:
+        return jsonify({"message": "No entries found for this week. Start logging your thoughts!"}), 200
+
+    last_week_contents = Thought.query.filter(
+        Thought.user_id == user_id,
+        Thought.date >= last_week_ago_utc,
+        Thought.date < week_ago_utc
+    ).all()
+
+    # Calculate stats
+    this_week = calculate_stats(this_week_contents)
+    last_week = calculate_stats(last_week_contents) if last_week_contents else None
+    last_week_stress_percent = last_week["stress_percent"] if last_week else 0
+    last_week_growth_percent = last_week["growth_percent"] if last_week else 0
+
+    # Trend calculation
+    if this_week["stress_percent"] >= this_week["growth_percent"]:
+        focus = "stress"
+        percent_change = round(this_week["stress_percent"] - last_week_stress_percent, 2)
+    else:
+        focus = "growth"
+        percent_change = round(this_week["growth_percent"] - last_week_growth_percent, 2)
+
+    # PRIVACY-SAFE: Use stats-only prompt (no actual thought content)
+    prompt = build_weekly_prompt_privacy_safe(this_week, last_week_stress_percent)
+
+    try:
+        response = model.generate_content(
+            prompt,
+            generation_config={
+                "max_output_tokens": 800,
+                "temperature": 0.7
+            }
+        )
+        ai_feedback = response.text
+    except Exception as e:
+        return jsonify({"error": f"Gemini API error: {str(e)}"}), 500
+
+    result = {
+        "total_entries": this_week["total_entries"],
+        "distribution": {
+            "stress_percent": this_week["stress_percent"],
+            "growth_percent": this_week["growth_percent"]
+        },
+        "dominant_category": this_week["dominant_category"],
+        "trend": {
+            "focus": focus,
+            "compared_to": "last_week",
+            "percent_change": percent_change
+        },
+        "category_count": this_week["category_count"],
+        "emotion_breakdown": this_week["emotion_breakdown"],
+        "ai_feedback": ai_feedback,
+        "cached": False
+    }
+
+    # Store in cache before returning
+    _weekly_feedback_cache[cache_key] = result
+    return jsonify(result), 200
