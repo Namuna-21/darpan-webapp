@@ -21,7 +21,6 @@ def create_app():
     
     from .models import User, Thought
     create_database(app)
-    print(app.url_map)
 
     
     
@@ -31,4 +30,4 @@ def create_database(app):
         with app.app_context():
             db.create_all()
         
-        print('Created Database!')
+        

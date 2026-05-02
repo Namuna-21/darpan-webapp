@@ -72,87 +72,164 @@ def calculate_stats(contents):
         "total_entries": total_entries,
         "stress_count": stress_count,
         "growth_count": growth_count,
-        "stress_percent": stress_percent,
-        "growth_percent": growth_percent,
+        "stress_activity_percent": stress_percent,
+        "growth_activity_percent": growth_percent,
         "category_count": category_count,
         "emotion_breakdown": emotion_breakdown,
         "dominant_category": dominant_category
     }
-     
+ 
+def get_last_7_days_trend(user_id):
+    """
+    Returns last 7 days stress/growth trend for graph (frontend ready)
+    """
+
+    today = now_nepal().date()
+    trend_data = []
+
+    for i in range(6, -1, -1):  # last 7 days (old → new)
+        day = today - timedelta(days=i)
+
+        start = datetime(day.year, day.month, day.day, tzinfo=NEPAL_TZ).astimezone(ZoneInfo("UTC"))
+        end = start + timedelta(days=1)
+
+        contents = Thought.query.filter(
+            Thought.user_id == user_id,
+            Thought.date >= start,
+            Thought.date < end
+        ).all()
+
+        stats = calculate_stats(contents)
+
+        trend_data.append({
+           "date": day.isoformat(),
+           "date_label": day.strftime("%a"),
+           "stress_activity_percent": stats["stress_activity_percent"],
+           "growth_activity_percent": stats["growth_activity_percent"],
+           "total_entries": stats["total_entries"]
+        })
+
+    return trend_data    
+
 def build_daily_prompt_privacy_safe(stats, yesterday_stress_percent):
-    """Builds the Gemini prompt using ONLY aggregated stats - NO user content."""
     category_summary = ", ".join([f"{k}: {v}" for k, v in stats["category_count"].items()])
-    emotion_summary = (
-        f"Positive: {stats['emotion_breakdown']['positive']}, "
-        f"Negative: {stats['emotion_breakdown']['negative']}, "
-        f"Neutral: {stats['emotion_breakdown']['neutral']}"
-    )
-    trend_direction = "up" if stats["stress_percent"] > yesterday_stress_percent else "down"
-    stress_change = round(abs(stats["stress_percent"] - yesterday_stress_percent), 2)
+
+    trend_direction = "increased" if stats["stress_activity_percent"] > yesterday_stress_percent else "decreased"
+    stress_change = round(abs(stats["stress_activity_percent"] - yesterday_stress_percent), 2)
 
     return f"""
-You are a compassionate mental wellness coach providing feedback based on a user's daily journal statistics.
+You are a warm, supportive mental wellness companion giving a DAILY reflection.
 
-IMPORTANT: You do NOT have access to the user's actual thoughts. Only provide feedback based on the numbers below.
+You are NOT analyzing personal thoughts. Only statistical patterns.
 
-Today's Statistics:
-- Total entries logged: {stats['total_entries']}
-- Category breakdown: {category_summary}
-- Stress-related entries: {stats['stress_count']} ({stats['stress_percent']}%)
-- Growth-related entries: {stats['growth_count']} ({stats['growth_percent']}%)
-- Emotion breakdown: {emotion_summary}
-- Most frequent category: {stats['dominant_category']}
-- Stress trend compared to yesterday: {trend_direction} by {stress_change}%
+========================
+DATA
+========================
+- Entries: {stats['total_entries']}
+- Categories: {category_summary}
+- Stress: {stats['stress_activity_percent']}%
+- Growth: {stats['growth_activity_percent']}%
+- Dominant: {stats['dominant_category']}
+- Stress trend vs yesterday: {trend_direction} by {stress_change}%
 
-Your response must include exactly:
-1. A warm 2-3 sentence reflection on what these patterns might indicate about their day.
-2. One specific actionable tip based on their dominant category ({stats['dominant_category']}).
-3. A short 1 sentence encouraging closing line.
+========================
+OUTPUT FORMAT (STRICT)
+========================
 
-Rules:
-- DO NOT make up or imagine what the user wrote. Speak only to the patterns.
-- Tone must be warm, human, and supportive. Never clinical or generic.
-- Acknowledge you're responding to patterns, not content (e.g., "Your tracking shows..." not "You wrote about...")
-- Total response must be under 150 words.
+REFLECTION:
+2–3 sentences about today's emotional pattern. Keep it simple and light.
+
+INSIGHT:
+1–2 sentences about dominant category meaning.
+
+SUGGESTION:
+1 small, practical action for today.
+
+CLOSING:
+1 short encouraging sentence.
+
+========================
+RULES
+========================
+- 80–120 words total
+- Very natural tone
+- No robotic phrasing
+- No incomplete sentences
 """.strip()
 
 def build_weekly_prompt_privacy_safe(stats, last_week_stress_percent):
-    """Builds the Gemini prompt using ONLY aggregated stats - NO user content."""
     category_summary = ", ".join([f"{k}: {v}" for k, v in stats["category_count"].items()])
-    emotion_summary = (
-        f"Positive: {stats['emotion_breakdown']['positive']}, "
-        f"Negative: {stats['emotion_breakdown']['negative']}, "
-        f"Neutral: {stats['emotion_breakdown']['neutral']}"
-    )
-    trend_direction = "up" if stats["stress_percent"] > last_week_stress_percent else "down"
-    stress_change = round(abs(stats["stress_percent"] - last_week_stress_percent), 2)
+
+    trend_direction = "increased" if stats["stress_activity_percent"] > last_week_stress_percent else "decreased"
+    stress_change = round(abs(stats["stress_activity_percent"] - last_week_stress_percent), 2)
 
     return f"""
-You are a compassionate mental wellness coach providing feedback based on a user's weekly journal statistics.
+You are a warm, emotionally intelligent mental wellness companion.
 
-IMPORTANT: You do NOT have access to the user's actual thoughts. Only provide feedback based on the numbers below.
+You are NOT analyzing personal thoughts. You are ONLY interpreting statistical patterns.
 
-This Week's Statistics:
-- Total entries logged: {stats['total_entries']}
-- Category breakdown: {category_summary}
-- Stress-related entries: {stats['stress_count']} ({stats['stress_percent']}%)
-- Growth-related entries: {stats['growth_count']} ({stats['growth_percent']}%)
-- Emotion breakdown: {emotion_summary}
-- Most frequent category: {stats['dominant_category']}
-- Stress trend compared to last week: {trend_direction} by {stress_change}%
+You must sound natural, human, and supportive. Avoid robotic, report-like, or overly formal language.
 
-Your response must include exactly:
-1. A 3-4 sentence reflection on what these weekly patterns suggest about their mental state.
-2. One key insight about what their dominant category ({stats['dominant_category']}) frequency may indicate.
-3. Two concrete actionable suggestions for the coming week based on these statistics.
-4. A motivational closing line.
+========================
+DATA (DO NOT REPEAT RAW NUMBERS BLINDLY)
+========================
+- Total entries: {stats['total_entries']}
+- Category distribution: {category_summary}
+- Stress level: {stats['stress_activity_percent']}%
+- Growth level: {stats['growth_percent']}%
+- Dominant focus: {stats['dominant_category']}
+- Stress trend vs last week: {trend_direction} by {stress_change}%
 
-Rules:
-- DO NOT make up or imagine what the user wrote. Speak only to the statistical patterns.
-- Tone must be warm, human, and coach-like. Never clinical or generic.
-- Acknowledge you're responding to data patterns (e.g., "The data shows..." not "You mentioned...")
-- Total response must be under 220 words.
+========================
+STRICT OUTPUT FORMAT (FOLLOW EXACTLY)
+========================
+
+REFLECTION:
+Write 3–5 complete sentences describing the overall emotional pattern of the week.
+- Must feel natural and human
+- Do NOT use phrases like "It sounds like"
+- Do NOT sound like a report
+- Must NOT end abruptly
+
+INSIGHT:
+Write 2–3 sentences explaining what the dominant category ({stats['dominant_category']}) may suggest about the user's mental focus or lifestyle pattern.
+
+SUGGESTIONS:
+Give 2 practical, realistic actions for next week.
+- Each must be short and actionable
+- Use bullet points
+
+CLOSING:
+Write 1 short encouraging sentence that feels warm and human.
+
+========================
+IMPORTANT RULES
+========================
+- MUST follow all 4 sections
+- MUST be at least 120–180 words total
+- NEVER end mid-sentence
+- NEVER sound clinical or robotic
+- DO NOT repeat raw numbers excessively
+- DO NOT assume personal life events
+- Keep tone supportive and human
 """.strip()
+
+
+def ensure_complete_response(text):
+    if not text:
+        return "You're showing up and reflecting—that itself matters. Keep going."
+
+    text = text.strip()
+
+    # Fix incomplete sentence ending
+    if text and text[-1] not in ".!?":
+        text += "."
+
+    # Only fallback if EXTREMELY short (almost empty)
+    if len(text.split()) < 5:
+        return "You're making an effort to reflect, and that matters. Try taking one small step forward today."
+
+    return text
 
 # ==================== INITIALIZE CACHES & BLUEPRINT ====================
 _daily_feedback_cache = {}
@@ -386,7 +463,7 @@ def get_week_summary():
     if not this_week_contents:
         return jsonify({
             "total_entries": 0,
-            "distribution": {"stress_percent": 0, "growth_percent": 0},
+            "distribution": {"stress_activity_percent": 0, "growth_activity_percent": 0},
             "dominant_category": None,
             "trend": {"focus": None, "compared_to": "last_week", "percent_change": 0}
         }), 200
@@ -394,22 +471,22 @@ def get_week_summary():
     # Calculate stats using shared helper
     this_week = calculate_stats(this_week_contents)
     last_week = calculate_stats(last_week_contents) if last_week_contents else None
-    last_week_stress_percent = last_week["stress_percent"] if last_week else 0
-    last_week_growth_percent = last_week["growth_percent"] if last_week else 0
+    last_week_stress_percent = last_week["stress_activity_percent"] if last_week else 0
+    last_week_growth_percent = last_week["growth_activity_percent"] if last_week else 0
 
     # Trend calculation
-    if this_week["stress_percent"] >= this_week["growth_percent"]:
+    if this_week["stress_activity_percent"] >= this_week["growth_activity_percent"]:
         focus = "stress"
-        percent_change = round(this_week["stress_percent"] - last_week_stress_percent, 2)
+        percent_change = round(this_week["stress_activity_percent"] - last_week_stress_percent, 2)
     else:
         focus = "growth"
-        percent_change = round(this_week["growth_percent"] - last_week_growth_percent, 2)
+        percent_change = round(this_week["growth_activity_percent"] - last_week_growth_percent, 2)
 
     return jsonify({
         "total_entries": this_week["total_entries"],
         "distribution": {
-            "stress_percent": this_week["stress_percent"],
-            "growth_percent": this_week["growth_percent"]
+            "stress_activity_percent": this_week["stress_activity_percent"],
+            "growth_activity_percent": this_week["growth_activity_percent"]
         },
         "dominant_category": this_week["dominant_category"],
         "trend": {
@@ -429,10 +506,13 @@ def get_daily_feedback():
 
     # Return cached feedback if already generated today
     if cache_key in _daily_feedback_cache:
-        return jsonify({"ai_feedback": _daily_feedback_cache[cache_key], "cached": True}), 200
+        return jsonify({
+            "ai_feedback": _daily_feedback_cache[cache_key],
+            "cached": True
+        }), 200
 
-    today_start_utc = start_of_day_nepal()       # start of today in UTC
-    yesterday_start_utc = start_of_day_nepal(1)  # start of yesterday in UTC
+    today_start_utc = start_of_day_nepal()
+    yesterday_start_utc = start_of_day_nepal(1)
 
     today_contents = Thought.query.filter(
         Thought.user_id == user_id,
@@ -440,7 +520,9 @@ def get_daily_feedback():
     ).all()
 
     if not today_contents:
-        return jsonify({"message": "No entries found for today. Start logging your thoughts!"}), 200
+        return jsonify({
+            "message": "No entries found for today. Start logging your thoughts!"
+        }), 200
 
     yesterday_contents = Thought.query.filter(
         Thought.user_id == user_id,
@@ -448,41 +530,57 @@ def get_daily_feedback():
         Thought.date < today_start_utc
     ).all()
 
-    # Calculate stats for today and yesterday
+    # ================== STATS ==================
     today_stats = calculate_stats(today_contents)
     yesterday_stats = calculate_stats(yesterday_contents) if yesterday_contents else None
-    yesterday_stress_percent = yesterday_stats["stress_percent"] if yesterday_stats else 0
 
-    # PRIVACY-SAFE: Use stats-only prompt (no actual thought content)
-    prompt = build_daily_prompt_privacy_safe(today_stats, yesterday_stress_percent)
+    # ================== FIX 1: USE CORRECT KEY ==================
+    yesterday_stress_percent = (
+        yesterday_stats["stress_activity_percent"] if yesterday_stats else 0
+    )
+
+    # ================== AI PROMPT ==================
+    prompt = build_daily_prompt_privacy_safe(
+        today_stats,
+        yesterday_stress_percent
+    )
 
     try:
         response = model.generate_content(
             prompt,
             generation_config={
                 "max_output_tokens": 600,
-                "temperature": 0.7
+                "temperature": 0.7,
+                "top_p": 0.7
             }
         )
-        ai_feedback = response.text
+
+        print("RAW GEMINI:", response.text)
+        ai_feedback = ensure_complete_response(response.text)
+
     except Exception as e:
         return jsonify({"error": f"Gemini API error: {str(e)}"}), 500
 
-    # Store in cache before returning
+    # ================== CACHE ==================
     _daily_feedback_cache[cache_key] = ai_feedback
 
+    # ================== FIX 2 + 3: RESPONSE KEYS ==================
     return jsonify({
         "period": "daily",
         "total_entries": today_stats["total_entries"],
-        "stress_percent": today_stats["stress_percent"],
-        "growth_percent": today_stats["growth_percent"],
+
+        # ✅ FIXED FIELD NAMES
+        "stress_activity_percent": today_stats["stress_activity_percent"],
+        "growth_activity_percent": today_stats["growth_activity_percent"],
+
         "dominant_category": today_stats["dominant_category"],
         "category_count": today_stats["category_count"],
         "emotion_breakdown": today_stats["emotion_breakdown"],
+
+        "yesterday_stress_percent": yesterday_stress_percent,
         "ai_feedback": ai_feedback,
         "cached": False
     }), 200
-
 
 @api.route('/api/weekly', methods=['GET'])
 @jwt_required()
@@ -495,17 +593,19 @@ def get_weekly():
     if cache_key in _weekly_feedback_cache:
         return jsonify(_weekly_feedback_cache[cache_key]), 200
 
-    week_ago_utc = start_of_week_nepal()        # start of this week in UTC
-    last_week_ago_utc = start_of_week_nepal(1)  # start of last week in UTC  
+    week_ago_utc = start_of_week_nepal()
+    last_week_ago_utc = start_of_week_nepal(1)
 
-    # Single DB query per period
+    # ================== DB QUERIES ==================
     this_week_contents = Thought.query.filter(
         Thought.user_id == user_id,
         Thought.date >= week_ago_utc
     ).all()
 
     if not this_week_contents:
-        return jsonify({"message": "No entries found for this week. Start logging your thoughts!"}), 200
+        return jsonify({
+            "message": "No entries found for this week. Start logging your thoughts!"
+        }), 200
 
     last_week_contents = Thought.query.filter(
         Thought.user_id == user_id,
@@ -513,53 +613,92 @@ def get_weekly():
         Thought.date < week_ago_utc
     ).all()
 
-    # Calculate stats
+    # ================== STATS ==================
     this_week = calculate_stats(this_week_contents)
     last_week = calculate_stats(last_week_contents) if last_week_contents else None
-    last_week_stress_percent = last_week["stress_percent"] if last_week else 0
-    last_week_growth_percent = last_week["growth_percent"] if last_week else 0
 
-    # Trend calculation
-    if this_week["stress_percent"] >= this_week["growth_percent"]:
+    # ================== FIX 1: USE CORRECT KEYS ==================
+    last_week_stress_percent = (
+        last_week["stress_activity_percent"] if last_week else 0
+    )
+    last_week_growth_percent = (
+        last_week["growth_activity_percent"] if last_week else 0
+    )
+
+    # ================== TREND CALCULATION ==================
+    if this_week["stress_activity_percent"] >= this_week["growth_activity_percent"]:
         focus = "stress"
-        percent_change = round(this_week["stress_percent"] - last_week_stress_percent, 2)
+        percent_change = round(
+            this_week["stress_activity_percent"] - last_week_stress_percent,
+            2
+        )
     else:
         focus = "growth"
-        percent_change = round(this_week["growth_percent"] - last_week_growth_percent, 2)
+        percent_change = round(
+            this_week["growth_activity_percent"] - last_week_growth_percent,
+            2
+        )
 
-    # PRIVACY-SAFE: Use stats-only prompt (no actual thought content)
-    prompt = build_weekly_prompt_privacy_safe(this_week, last_week_stress_percent)
+    # ================== AI PROMPT ==================
+    prompt = build_weekly_prompt_privacy_safe(
+        this_week,
+        last_week_stress_percent
+    )
 
     try:
         response = model.generate_content(
             prompt,
             generation_config={
-                "max_output_tokens": 800,
-                "temperature": 0.7
+                "max_output_tokens": 600,
+                "temperature": 0.7,
+                "top_p": 0.7
             }
         )
-        ai_feedback = response.text
+
+        print("RAW GEMINI:", response.text)
+        ai_feedback = ensure_complete_response(response.text)
+
     except Exception as e:
         return jsonify({"error": f"Gemini API error: {str(e)}"}), 500
 
+    # ================== CATEGORY DISTRIBUTION ==================
+    category_distribution = [
+        {"category": k, "count": v}
+        for k, v in this_week["category_count"].items()
+    ]
+
+    # ================== FINAL RESPONSE ==================
     result = {
+        "trend_7_days": get_last_7_days_trend(user_id),
         "total_entries": this_week["total_entries"],
+
+        # ✅ FIXED CONSISTENT KEYS
         "distribution": {
-            "stress_percent": this_week["stress_percent"],
-            "growth_percent": this_week["growth_percent"]
+            "stress_activity_percent": this_week["stress_activity_percent"],
+            "growth_activity_percent": this_week["growth_activity_percent"]
         },
+
         "dominant_category": this_week["dominant_category"],
+
         "trend": {
             "focus": focus,
-            "compared_to": "last_week",
             "percent_change": percent_change
         },
-        "category_count": this_week["category_count"],
+
+        "category_distribution": category_distribution,
         "emotion_breakdown": this_week["emotion_breakdown"],
+
         "ai_feedback": ai_feedback,
         "cached": False
     }
 
-    # Store in cache before returning
+    # ================== CACHE ==================
     _weekly_feedback_cache[cache_key] = result
+
     return jsonify(result), 200
+
+@api.route('/api/analytics/trend-7days', methods=['GET'])
+@jwt_required()
+def trend_7days():
+    user_id = int(get_jwt_identity())
+    return jsonify(get_last_7_days_trend(user_id)), 200
